@@ -99,6 +99,30 @@
     "expect": {"ready_to_create": true, "missing_fields": [], "invalid_fields": [], "warning_count": 0}
   },
   {
+    "name": "bug without reproduction steps",
+    "customer_message": "Login button does nothing on Safari. acct_6610.",
+    "arguments": {
+      "title": "Login button unresponsive on Safari",
+      "priority": "p1",
+      "description": "Clicking the login button on Safari does nothing for the customer.",
+      "labels": ["bug"],
+      "affected_account": "acct_6610"
+    },
+    "expect": {"ready_to_create": false, "missing_fields": ["reproduction_steps"], "invalid_fields": [], "warning_count": 0}
+  },
+  {
+    "name": "duplicate labels are removed",
+    "customer_message": "Pricing page has a typo in the Pro plan. acct_4402.",
+    "arguments": {
+      "title": "Typo on Pro plan pricing card",
+      "priority": "p3",
+      "description": "The Pro plan card on the pricing page has a spelling mistake.",
+      "labels": ["documentation", "Documentation"],
+      "affected_account": "acct_4402"
+    },
+    "expect": {"ready_to_create": true, "missing_fields": [], "invalid_fields": [], "warning_count": 1}
+  },
+  {
     "name": "nothing sent",
     "customer_message": "(claude called the tool with no fields)",
     "arguments": {},

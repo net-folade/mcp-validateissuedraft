@@ -75,6 +75,26 @@ class ListLinearTeamsTest(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, 'error contacting linear: field not found'):
             server.list_linear_teams()
 
+    def test_empty_errors_list_has_no_data(self, post: mock.Mock) -> None:
+        post.return_value = httpx.Response(200, json={'errors': []})
+        with self.assertRaisesRegex(ToolError, 'reply has no data'):
+            server.list_linear_teams()
+
+    def test_missing_data(self, post: mock.Mock) -> None:
+        post.return_value = httpx.Response(200, json={})
+        with self.assertRaisesRegex(ToolError, 'reply has no data'):
+            server.list_linear_teams()
+
+    def test_json_that_is_not_an_object(self, post: mock.Mock) -> None:
+        post.return_value = httpx.Response(200, json=[1])
+        with self.assertRaisesRegex(ToolError, 'unexpected json'):
+            server.list_linear_teams()
+
+    def test_400_graphql_error_is_readable(self, post: mock.Mock) -> None:
+        post.return_value = httpx.Response(400, json={'errors': [{'message': 'Argument Validation Error'}]})
+        with self.assertRaisesRegex(ToolError, 'error contacting linear: Argument Validation Error$'):
+            server.list_linear_teams()
+
 
 READY_DRAFT = {
     'team_key': 'eng',
@@ -87,7 +107,7 @@ READY_DRAFT = {
 }
 
 TEAM_AND_LABELS = httpx.Response(200, json={'data': {
-    'teams': {'nodes': [{'id': 'team-1', 'key': 'ENG'}]},
+    'teams': {'nodes': [{'id': 'team-1', 'key': 'ENG', 'name': 'Engineering'}]},
     'issueLabels': {'nodes': [
         {'id': 'label-bug', 'name': 'Bug'},
         {'id': 'label-billing', 'name': 'billing'},
@@ -95,88 +115,164 @@ TEAM_AND_LABELS = httpx.Response(200, json={'data': {
     ]},
 }})
 
-CREATED = httpx.Response(200, json={'data': {'issueCreate': {
-    'success': True,
-    'issue': {'id': 'issue-1', 'identifier': 'ENG-42', 'url': 'https://linear.app/x/issue/ENG-42'},
-}}})
+NOT_FOUND = httpx.Response(200, json={'data': {'issues': {'nodes': []}}})
+
+ISSUE = {'id': 'issue-1', 'identifier': 'ENG-42', 'url': 'https://linear.app/x/issue/ENG-42'}
+FOUND = httpx.Response(200, json={'data': {'issues': {'nodes': [ISSUE]}}})
+CREATED = httpx.Response(200, json={'data': {'issueCreate': {'success': True, 'issue': ISSUE}}})
 
 
-def create_issue(arguments: dict) -> dict:
-    result = asyncio.run(mcp.call_tool('create_linear_issue', arguments))
+def call(name: str, arguments: dict) -> dict:
+    result = asyncio.run(mcp.call_tool(name, arguments))
     return result.structured_content
 
 
 @mock.patch.dict(os.environ, ENV)
 @mock.patch('server.httpx.post')
-class CreateLinearIssueTest(unittest.TestCase):
-    def test_creates_issue(self, post: mock.Mock) -> None:
-        post.side_effect = [TEAM_AND_LABELS, CREATED]
+class ListLinearLabelsTest(unittest.TestCase):
+    def test_returns_team_and_labels(self, post: mock.Mock) -> None:
+        post.return_value = TEAM_AND_LABELS
+        result = call('list_linear_labels', {'team_key': 'eng'})
+        self.assertEqual(result['team'], {'id': 'team-1', 'key': 'ENG', 'name': 'Engineering'})
+        self.assertEqual([label['name'] for label in result['labels']], ['Bug', 'billing', 'Feature'])
+        self.assertEqual(post.call_args.kwargs['json']['variables'], {'key': 'eng'})
 
-        result = create_issue(READY_DRAFT)
+    def test_unknown_team(self, post: mock.Mock) -> None:
+        post.return_value = httpx.Response(200, json={'data': {'teams': {'nodes': []}, 'issueLabels': {'nodes': []}}})
+        with self.assertRaisesRegex(ToolError, "no linear team with key 'nope'"):
+            server.list_linear_labels(team_key='nope')
 
-        self.assertTrue(result['created'])
-        self.assertEqual(result['issue'], {'id': 'issue-1', 'identifier': 'ENG-42', 'url': 'https://linear.app/x/issue/ENG-42'})
-        self.assertEqual(post.call_count, 2)
-        self.assertEqual(post.call_args_list[0].kwargs['json']['variables'], {'key': 'eng'})
-        issue_input = post.call_args_list[1].kwargs['json']['variables']['input']
-        self.assertEqual(issue_input['teamId'], 'team-1')
-        self.assertEqual(issue_input['title'], 'Checkout fails on submit')
-        self.assertEqual(issue_input['priority'], 2)
-        self.assertEqual(issue_input['labelIds'], ['label-bug', 'label-billing'])
-        self.assertEqual(issue_input['description'], (
-            'Clicking pay shows a spinner forever.'
-            '\n\n## reproduction steps\n\n1. add item 2. click pay'
-            '\n\n## affected account\n\nacct_1234'
-        ))
+
+@mock.patch.dict(os.environ, ENV)
+@mock.patch('server.httpx.post')
+class PreviewLinearIssueTest(unittest.TestCase):
+    def setUp(self) -> None:
+        server.PENDING_ISSUES.clear()
+
+    def test_preview(self, post: mock.Mock) -> None:
+        post.return_value = TEAM_AND_LABELS
+
+        result = call('preview_linear_issue', READY_DRAFT)
+
+        self.assertTrue(result['report']['ready_to_create'])
+        self.assertEqual(result['preview'], {
+            'team': 'ENG',
+            'title': 'Checkout fails on submit',
+            'priority': 'p1',
+            'labels': ['bug', 'billing'],
+            'description': (
+                'Clicking pay shows a spinner forever.'
+                '\n\n## reproduction steps\n\n1. add item 2. click pay'
+                '\n\n## affected account\n\nacct_1234'
+            ),
+        })
+        token = result['approval_token']
+        self.assertEqual(server.PENDING_ISSUES[token], {
+            'teamId': 'team-1',
+            'title': 'Checkout fails on submit',
+            'description': result['preview']['description'],
+            'priority': 2,
+            'labelIds': ['label-bug', 'label-billing'],
+        })
+        self.assertEqual(post.call_count, 1)  # read only: no mutation
+
+    def test_same_draft_same_token(self, post: mock.Mock) -> None:
+        post.return_value = TEAM_AND_LABELS
+        first = call('preview_linear_issue', READY_DRAFT)['approval_token']
+        second = call('preview_linear_issue', READY_DRAFT)['approval_token']
+        changed = call('preview_linear_issue', {**READY_DRAFT, 'title': 'Checkout fails on pay'})['approval_token']
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, changed)
 
     def test_priority_mapping(self, post: mock.Mock) -> None:
+        post.return_value = TEAM_AND_LABELS
         for priority, expected in [('p0', 1), ('p1', 2), ('p2', 3), ('p3', 4)]:
-            post.reset_mock()
-            post.side_effect = [TEAM_AND_LABELS, CREATED]
-            create_issue({**READY_DRAFT, 'priority': priority})
-            self.assertEqual(post.call_args_list[1].kwargs['json']['variables']['input']['priority'], expected, priority)
+            token = call('preview_linear_issue', {**READY_DRAFT, 'priority': priority})['approval_token']
+            self.assertEqual(server.PENDING_ISSUES[token]['priority'], expected, priority)
 
     def test_no_reproduction_steps_section_when_absent(self, post: mock.Mock) -> None:
-        post.side_effect = [TEAM_AND_LABELS, CREATED]
+        post.return_value = TEAM_AND_LABELS
         draft = {**READY_DRAFT, 'labels': ['feature']}
         del draft['reproduction_steps']
 
-        self.assertTrue(create_issue(draft)['created'])
-        description = post.call_args_list[1].kwargs['json']['variables']['input']['description']
+        description = call('preview_linear_issue', draft)['preview']['description']
         self.assertNotIn('reproduction steps', description)
         self.assertIn('## affected account', description)
 
-    def test_invalid_draft_creates_nothing(self, post: mock.Mock) -> None:
-        result = create_issue({**READY_DRAFT, 'priority': 'urgent'})
+    def test_invalid_draft_calls_nothing(self, post: mock.Mock) -> None:
+        result = call('preview_linear_issue', {**READY_DRAFT, 'priority': 'urgent'})
 
-        self.assertFalse(result['created'])
-        self.assertIsNone(result['issue'])
         self.assertFalse(result['report']['ready_to_create'])
         self.assertIn('priority', result['report']['invalid_fields'])
+        self.assertIsNone(result['preview'])
+        self.assertIsNone(result['approval_token'])
         post.assert_not_called()
 
-    def test_unknown_team(self, post: mock.Mock) -> None:
-        post.return_value = httpx.Response(200, json={'data': {
-            'teams': {'nodes': []},
-            'issueLabels': {'nodes': []},
-        }})
-        with self.assertRaisesRegex(ToolError, "no linear team with key 'nope'"):
-            server.create_linear_issue(**{**READY_DRAFT, 'team_key': 'nope'})
-        self.assertEqual(post.call_count, 1)
+    def test_label_missing_in_linear_makes_draft_not_ready(self, post: mock.Mock) -> None:
+        post.return_value = TEAM_AND_LABELS
+        result = call('preview_linear_issue', {**READY_DRAFT, 'labels': ['bug', 'documentation']})
 
-    def test_label_missing_in_linear(self, post: mock.Mock) -> None:
-        post.return_value = httpx.Response(200, json={'data': {
-            'teams': {'nodes': [{'id': 'team-1', 'key': 'ENG'}]},
-            'issueLabels': {'nodes': [{'id': 'label-bug', 'name': 'Bug'}]},
-        }})
-        with self.assertRaisesRegex(ToolError, r"labels not found in linear for team 'eng': \['billing'\]"):
-            server.create_linear_issue(**READY_DRAFT)
-        self.assertEqual(post.call_count, 1)
+        self.assertFalse(result['report']['ready_to_create'])
+        self.assertIn("['documentation']", result['report']['invalid_fields']['labels'])
+        self.assertIsNone(result['approval_token'])
+        self.assertEqual(server.PENDING_ISSUES, {})
+
+
+@mock.patch.dict(os.environ, ENV)
+@mock.patch('server.httpx.post')
+class CreateApprovedIssueTest(unittest.TestCase):
+    def setUp(self) -> None:
+        server.PENDING_ISSUES.clear()
+
+    def preview(self, post: mock.Mock) -> str:
+        post.return_value = TEAM_AND_LABELS
+        token = call('preview_linear_issue', READY_DRAFT)['approval_token']
+        post.reset_mock(return_value=True)
+        return token
+
+    def test_creates_previewed_issue(self, post: mock.Mock) -> None:
+        token = self.preview(post)
+        issue_input = dict(server.PENDING_ISSUES[token])
+        post.side_effect = [NOT_FOUND, CREATED]
+
+        result = call('create_approved_issue', {'approval_token': token})
+
+        self.assertEqual(result, {'created': True, 'issue': ISSUE})
+        self.assertEqual(post.call_args_list[0].kwargs['json']['variables'], {'id': token})
+        self.assertEqual(post.call_args_list[1].kwargs['json']['variables']['input'], {**issue_input, 'id': token})
+        self.assertEqual(server.PENDING_ISSUES, {})
+
+    def test_unknown_token_creates_nothing(self, post: mock.Mock) -> None:
+        with self.assertRaisesRegex(ToolError, 'unknown approval token'):
+            server.create_approved_issue(approval_token='made-up')
+        post.assert_not_called()
+
+    def test_existing_issue_is_returned_not_duplicated(self, post: mock.Mock) -> None:
+        token = self.preview(post)
+        post.side_effect = [FOUND]
+
+        result = call('create_approved_issue', {'approval_token': token})
+
+        self.assertEqual(result, {'created': False, 'issue': ISSUE})
+        self.assertEqual(post.call_count, 1)  # no mutation sent
+
+    def test_timeout_then_retry_does_not_duplicate(self, post: mock.Mock) -> None:
+        token = self.preview(post)
+        post.side_effect = [NOT_FOUND, httpx.ReadTimeout('timed out')]
+        with self.assertRaisesRegex(ToolError, 'safe: it will not create a duplicate'):
+            server.create_approved_issue(approval_token=token)
+        self.assertIn(token, server.PENDING_ISSUES)
+
+        # linear did create it before the timeout; the retry finds it
+        post.side_effect = [FOUND]
+        result = call('create_approved_issue', {'approval_token': token})
+        self.assertEqual(result, {'created': False, 'issue': ISSUE})
 
     def test_linear_reports_failure(self, post: mock.Mock) -> None:
-        post.side_effect = [TEAM_AND_LABELS, httpx.Response(200, json={'data': {'issueCreate': {'success': False, 'issue': None}}})]
+        token = self.preview(post)
+        post.side_effect = [NOT_FOUND, httpx.Response(200, json={'data': {'issueCreate': {'success': False, 'issue': None}}})]
         with self.assertRaisesRegex(ToolError, 'linear did not create the issue'):
-            server.create_linear_issue(**READY_DRAFT)
+            server.create_approved_issue(approval_token=token)
 
 
 if __name__ == '__main__':
